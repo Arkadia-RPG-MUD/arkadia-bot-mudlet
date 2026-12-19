@@ -14,17 +14,66 @@ local function database()
   if db and people and people.db and people.db.people then return people,people.db.people end
 end
 
+local function roomID(value)
+  local n=tonumber(value)
+  if n and n>=1 and n<=2147483647 and n%1==0 then return n end
+end
+
+-- Capture the mapper ID before ArkadiaScripts schedules its delayed update.
+-- Keep the original callback and remove our wrapper when BP stops.
+local function detach()
+  if P.watched and P.watched.process_someone==P.wrapper then
+    P.watched.process_someone=P.original
+  end
+  P.watched,P.wrapper,P.original=nil,nil,nil
+end
+
+local function report(people,short,title,room)
+  if not room or not P.session or type(short)~="string" or type(title)~="string" then return end
+  local name,desc=people:process_trigger_data(short,title)
+  if type(name)~="string" or name=="" then return end
+  local params={name=name,short=desc or "",room_id=string.format("%.0f",room),title=title}
+  -- Allow ArkadiaScripts to finish its own write before applying the shared row.
+  R.after(P,0.55,function()
+    R.call(P,"introduce",params,function(reply,err)
+      if not reply then R.say(P,err or "Nie zapisano lokacji przedstawienia.");return end
+      if reply.revision~=P.revision then
+        if P.busy or P.uploading then P.again=true else R.sync(P,false) end
+      end
+    end)
+  end)
+end
+
+function P:init()
+  local people=scripts and scripts.people
+  if not self.session or not people or type(people.process_someone)~="function" then return end
+  if self.watched==people and people.process_someone==self.wrapper then return end
+  detach()
+  local original=people.process_someone
+  local function wrapper(obj,short,title,...)
+    if P.wrapper==wrapper then
+      local room=roomID(amap and amap.curr and amap.curr.id)
+      pcall(report,obj,short,title,room)
+    end
+    return original(obj,short,title,...)
+  end
+  self.watched,self.wrapper,self.original=people,wrapper,original
+  people.process_someone=wrapper
+end
+
 function P.valid(row)
   if type(row)=="table" and row.archived==true then return type(row.id)=="number" and row.id>0 end
   if type(row)~="table" or type(row.id)~="number" or row.id<=0 or type(row.name)~="string"
       or type(row.short)~="string" or type(row.title)~="string" or type(row.guild)~="string"
       or row.name=="" or row.short=="" or (row.previous and type(row.previous)~="table") then return false end
+  if row.room_id~=nil and row.room_id~=-1 and not roomID(row.room_id) then return false end
   for _,old in ipairs(row.previous or {}) do
     if type(old)~="table" or type(old.name)~="string" or type(old.short)~="string" then return false end
   end
   return true
 end
 function P:clear()
+  detach()
   self.rows,self.root,self.retry=nil,nil,nil
 end
 
@@ -100,13 +149,14 @@ local function writeOne(sheet,people,row,localRows,owners)
   end
   if not group then
     local ok=db:add(sheet,{name=row.name,short=row.short,title=row.title,guild=guild,
-      updated=getTime(true,"dd/MM/yyyy hh:mm:ss"),room_id=-1})
+      updated=getTime(true,"dd/MM/yyyy hh:mm:ss"),room_id=row.room_id or -1})
     if not ok then return false end
     return true,1,0
   end
   local changed=0
   for _,old in ipairs(group) do
-    if old.name~=row.name or old.short~=row.short or (old.title or "")~=row.title or tonumber(old.guild or 0)~=guild then
+    if old.name~=row.name or old.short~=row.short or (old.title or "")~=row.title or tonumber(old.guild or 0)~=guild
+        or (row.room_id~=nil and tonumber(old.room_id)~=row.room_id) then
       -- Re-read by ID just before writing. A private note, enemy flag or
       -- last-seen room may have changed while an earlier batch was running.
       local fresh=people:retrieve_person_by_id(assert(tonumber(old._row_id)))
@@ -114,6 +164,7 @@ local function writeOne(sheet,people,row,localRows,owners)
       if not target or identity(target)~=identity(old) then return false end
       local oldName,oldShort=target.name,target.short
       target.name,target.short,target.title,target.guild=row.name,row.short,row.title,guild
+      if row.room_id~=nil then target.room_id=row.room_id end
       target.updated=getTime(true,"dd/MM/yyyy hh:mm:ss")
       if not db:update(sheet,target) then return false end
       clearOldTokens(people,oldName,oldShort)
@@ -124,6 +175,7 @@ local function writeOne(sheet,people,row,localRows,owners)
 end
 
 function P:apply(items,full,finish)
+  self:init()
   local nextRows={}
   if not full then for k,v in pairs(self.rows or {}) do nextRows[k]=v end end
   for _,row in ipairs(items) do
@@ -174,6 +226,7 @@ function P:apply(items,full,finish)
 end
 
 function P:reloaded(force)
+  self:init()
   local people=database()
   if not self.session or not people or self.retry or not self.revision then return end
   if not force and self.root==people.db then return end
@@ -193,7 +246,7 @@ function P:import()
   codes[9]="BK" -- BK and PE use the same code in ArkadiaScripts.
   local data={}
   for _,row in pairs(rows) do
-    data[#data+1]={name=row.name or "",short=row.short or "",title=row.title or "",guild=codes[tonumber(row.guild)] or ""}
+    data[#data+1]={name=row.name or "",short=row.short or "",title=row.title or "",guild=codes[tonumber(row.guild)] or "",room_id=roomID(row.room_id)}
   end
   local pos,added,invalid=1,0,0
   self.uploading=true
@@ -228,6 +281,7 @@ function P:command(cmd,arg)
   for _,row in pairs(self.rows or {}) do
     local line=row.name..(row.guild~="" and " ["..row.guild.."]" or "").." | "..row.short
         ..(row.title~="" and " | "..row.title or "")
+        ..(roomID(row.room_id) and " | Lokacja: "..row.room_id or "")
     if q=="" or B.safeMessage(line):lower():find(q,1,true) then hits[#hits+1]=line end
   end
   table.sort(hits)
