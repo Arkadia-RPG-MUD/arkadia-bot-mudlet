@@ -35,8 +35,11 @@ local function report(people,short,title,room)
   local params={name=name,short=desc or "",room_id=string.format("%.0f",room),title=title}
   -- Allow ArkadiaScripts to finish its own write before applying the shared row.
   R.after(P,0.55,function()
-    R.call(P,"introduce",params,function(reply,err)
-      if not reply then R.say(P,err or "Nie zapisano lokacji przedstawienia.");return end
+    R.call(P,"introduce",params,function(reply,err,debugOnly)
+      if not reply then
+        if not debugOnly then R.say(P,err or "Nie zapisano lokacji przedstawienia.") end
+        return
+      end
       if reply.revision~=P.revision then
         if P.busy or P.uploading then P.again=true else R.sync(P,false) end
       end
@@ -260,10 +263,11 @@ function P:import()
     end
     local pack={}
     for i=pos,math.min(pos+199,#data) do pack[#pack+1]=data[i] end
-    R.call(self,"import",{data=yajl.to_string(pack)},function(reply,err)
+    R.call(self,"import",{data=yajl.to_string(pack)},function(reply,err,debugOnly)
       if not reply or not reply.added or not reply.invalid then
         self.uploading=nil
-        R.say(self,"Import przerwany. Zapisano "..added..". "..(err or "Bledna odpowiedz."))
+        R.say(self,"Import przerwany. Zapisano "..added.."."..
+          (debugOnly and "" or " "..(err or "Bledna odpowiedz.")))
         return
       end
       added,invalid,pos=added+reply.added,invalid+reply.invalid,pos+#pack

@@ -3,8 +3,10 @@ if ArkadiaRadar and ArkadiaRadar.uninstall then ArkadiaRadar.uninstall() end
 ArkadiaRadar = {url="https://bot.example.org/api/v1/map/position", token="CHANGE_ME", enabled=false, handlers={}, lastSent=0, seq=0}
 local R=ArkadiaRadar
 local function say(s) echo("\n[radar] "..s.."\n") end
-local function failed(reason,status)
-  if not R.lastError or R.lastErrorText~=reason or getEpoch()-R.lastError>=30 then
+local function failed(reason,status,debugOnly)
+  if debugOnly then
+    if ArkadiaBot.trace then ArkadiaBot.trace("RADAR","Pozycja: "..reason) end
+  elseif not R.lastError or R.lastErrorText~=reason or getEpoch()-R.lastError>=30 then
     say("Pozycja: "..reason);R.lastError=getEpoch();R.lastErrorText=reason
   end
   if R.enabled then R.lastRoom=nil;R.retryAt=getEpoch()+((status==401 or status==403 or status==404 or status==429) and 30 or 5) end

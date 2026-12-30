@@ -59,7 +59,8 @@ local function observationTime()
   end
   return math.floor(now)
 end
-local function reportError(err,status,manual)
+local function reportError(err,status,manual,debugOnly)
+  if debugOnly then return end
   if manual or getEpoch()-K.lastErrorAt>=60 then
     say(err);K.lastErrorAt=getEpoch()
   end
@@ -333,9 +334,9 @@ function K.onSystem(text)
   if not pct or tonumber(pct)>100 then return end
   local g=K.generation
   K.systemNext=math.max(now+60,K.systemNext or 0)
-  B.request("calendar","system",{born=b.born,local_time=b.local_time,uptime=b.uptime,darkness=pct},function(v,err,status)
+  B.request("calendar","system",{born=b.born,local_time=b.local_time,uptime=b.uptime,darkness=pct},function(v,err,status,debugOnly)
     if g~=K.generation then return end
-    if err then reportError(err,status,false);return end
+    if err then reportError(err,status,false,debugOnly);return end
     if type(v)=="table" and v.percent then trace("Ciemnosc: "..v.percent.."% | pomiar na serwerze.") end
   end)
 end
@@ -346,9 +347,9 @@ local function maybeMeasure(world)
   if type(world)~="table" or world.due~=true or not canMeasure() or getEpoch()<(K.systemNext or 0) then return end
   local g=K.generation
   K.systemNext=getEpoch()+60
-  B.request("calendar","system-claim",{kind="world"},function(reply,err,status)
+  B.request("calendar","system-claim",{kind="world"},function(reply,err,status,debugOnly)
     if g~=K.generation or not canMeasure() then return end
-    if err then reportError(err,status,false);return end
+    if err then reportError(err,status,false,debugOnly);return end
     if type(reply)=="table" and reply.granted==true then
       K.systemNext=getEpoch()+1800
       trace("Automatyczny pomiar Ciemnosci.")
@@ -360,9 +361,9 @@ function K.fetch(d,manual,rows,stats)
   if manual and not domain() then say(skyLabel(localSky())) end
   local g=K.generation
   local sentAt=getEpoch()
-  B.request("calendar","list",{domain=d or "all"},function(v,err,status)
+  B.request("calendar","list",{domain=d or "all"},function(v,err,status,debugOnly)
     if g~=K.generation then return end
-    if err then reportError(err,status,manual);return end
+    if err then reportError(err,status,manual,debugOnly);return end
     local function received(x)
       if type(x)~="table" or type(x.domain)~="string" or type(x.status)~="string" then
         reportError("Nieprawidlowy format kalendarza.",nil,manual);return
@@ -393,9 +394,9 @@ local function observation(d,kind,line)
   if not manual and not snapshot then trace("GMCP: "..(kind=="dawn" and "jasno" or "ciemno").." ("..d..") - synchronizuje zegar.") end
   local params={domain=d,kind=kind,line=line or "",observed_at=tostring(observedAt)}
   if snapshot then params.daylight=K.daylight and "day" or "night" end
-  B.request("calendar","observe",params,function(v,err,status)
+  B.request("calendar","observe",params,function(v,err,status,debugOnly)
     if g~=K.generation then return end
-    if err then reportError(err,status,not snapshot);return end
+    if err then reportError(err,status,not snapshot,debugOnly);return end
     if type(v)~="table" or type(v.view)~="table" then reportError("Nieprawidlowa odpowiedz synchronizacji.",nil,manual);return end
     remember(v.view,sentAt)
     if snapshot then trace(d.." | GMCP: "..params.daylight);return end

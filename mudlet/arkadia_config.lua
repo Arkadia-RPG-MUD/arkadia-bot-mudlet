@@ -20,7 +20,10 @@ local function validServer(s)
 end
 local function validToken(s) return type(s)=="string" and #s==64 and s:match("^[a-f0-9]+$")~=nil end
 local function say(s) echo("\n[bot] "..s.."\n") end
-local C={debug=false,server="",token="",mob_enabled=true,lg_enabled=true,bp_enabled=true,mob_map=true,mob_delay_ms=500,radar_enabled=false,auto_update=true,calendar_enabled=true,calendar_system_auto=false,calendar_clock=true,calendar_clock_x=-1,calendar_clock_y=-1}
+local C={debug=false,server="",token="",mob_enabled=true,lg_enabled=true,bp_enabled=true,mob_map=true,mob_delay_ms=500,mob_cooldown_min=ArkadiaMob.cooldownMinutes,radar_enabled=false,auto_update=true,calendar_enabled=true,calendar_system_auto=false,calendar_clock=true,calendar_clock_x=-1,calendar_clock_y=-1}
+local function validCooldown(value)
+  return type(value)=="number" and value>=0 and value%1==0
+end
 local function copyConfig()
   local n={};for k,v in pairs(C) do n[k]=v end;return n
 end
@@ -32,6 +35,7 @@ if f then
     C.server=validServer(d.server) or "";C.token=(C.server~="" and validToken(d.token)) and d.token or ""
     local ms=d.mob_delay_ms
     if type(ms)=="number" and ms>=0 and ms<=5000 and ms%1==0 then C.mob_delay_ms=ms end
+    if validCooldown(d.mob_cooldown_min) then C.mob_cooldown_min=d.mob_cooldown_min end
     for _,k in ipairs({"debug","mob_enabled","lg_enabled","bp_enabled","mob_map","radar_enabled","auto_update","calendar_enabled","calendar_system_auto","calendar_clock"}) do if type(d[k])=="boolean" then C[k]=d[k] end end
     for _,k in ipairs({"calendar_clock_x","calendar_clock_y"}) do
       if type(d[k])=="number" and d[k]>=-1 and d[k]<=10000 and d[k]==math.floor(d[k]) then C[k]=d[k] end
@@ -48,6 +52,7 @@ local function apply()
   ArkadiaMob.token=B.token
   ArkadiaMob.mapOn=C.mob_map
   ArkadiaMob.setDelay(C.mob_delay_ms)
+  ArkadiaMob.cooldownMinutes=C.mob_cooldown_min
   B.updater.auto=C.auto_update
   if ArkadiaCalendar then ArkadiaCalendar.autoSystem=C.calendar_system_auto end
   if ArkadiaCalendar and ArkadiaCalendar.configureClock then ArkadiaCalendar.configureClock(C.calendar_clock,C.calendar_clock_x,C.calendar_clock_y) end
@@ -103,16 +108,17 @@ local function applyPreferences()
   if allowed.mob and C.mob_enabled and not ArkadiaMob.enabled then ArkadiaMob.start(true) end
   if allowed.map and C.radar_enabled and not ArkadiaRadar.enabled then ArkadiaRadar.start() end
 end
-local function failedAccess(reason,status)
+local function failedAccess(reason,status,debugOnly)
   cancelCheck()
-  accessState=reason
+  accessState=debugOnly and "polaczenie HTTP/2 zamkniete" or reason
   if status==401 or status==403 or status==404 then
     -- Wait for the user to fix configuration or explicitly retry.
     retryAt=math.huge
     if R then R.reset() end
     ArkadiaRadar.stop(true);ArkadiaMob.stop(true);if ArkadiaCalendar then ArkadiaCalendar.stop() end
   else retryAt=getEpoch()+30 end
-  say("Test serwera i tokenu: "..reason)
+  if debugOnly then B.trace("BOT","Test serwera i tokenu: "..reason)
+  else say("Test serwera i tokenu: "..reason) end
 end
 local function checkAccess(manual)
   if C.server=="" or C.token=="" then if manual then missingConfig() end;return end
@@ -127,8 +133,8 @@ local function checkAccess(manual)
   local ok,ret,err=pcall(function()
     return postHTTP(yajl.to_string({module="info",command="modules",params={status="active"}}),pending,B.headers(C.token))
   end)
-  local reason,status=B.startError(ok,ret,err)
-  if reason then failedAccess(reason,status);return end
+  local reason,status,debugOnly=B.startError(ok,ret,err)
+  if reason then failedAccess(reason,status,debugOnly);return end
   timeout=tempTimer(20,function() timeout=nil;failedAccess("Limit czasu odpowiedzi API (20 s). Sprawdz serwer i proxy.") end)
 end
 local function ensure()
@@ -267,12 +273,31 @@ function B.command(module,command,raw)
       say("Potwierdzenie moba: "..C.mob_delay_ms.." ms"..(C.mob_delay_ms==0 and " (wylaczone)" or "")..". /mob delay [0-5000]")
       return
     end
+    if module=="mob" and command=="cooldown" then
+      local arg=(raw or ""):match("^%s*(.-)%s*$")
+      if arg~="" then
+        local minutes=arg:match("^%d+$") and tonumber(arg)
+        if not validCooldown(minutes) then
+          say("Uzyj /mob cooldown [min]. Podaj nieujemna liczbe calkowita.")
+          return
+        end
+        if minutes~=C.mob_cooldown_min then
+          if not preference("mob_cooldown_min",minutes) then return end
+          ArkadiaMob.cooldownMinutes=minutes
+        end
+      end
+      say("Minimalny czas od wizyty dla /mob idz: "..C.mob_cooldown_min.." min.")
+      return
+    end
     if (module=="map" or module=="mob") and (command=="on" or command=="off" or command=="status" or (module=="mob" and command=="map")) then
       local field=module=="map" and "radar_enabled" or "mob_enabled"
       local obj=module=="map" and ArkadiaRadar or ArkadiaMob
       if command=="status" then
         say((module=="map" and "Radar" or "Tracker")..(obj.enabled and " wlaczony" or " wylaczony").." | Auto-start: "..(C[field] and "ON" or "OFF"))
-        if module=="mob" then say("Podswietlanie mapy: "..(C.mob_map and "ON" or "OFF").." | Potwierdzenie: "..C.mob_delay_ms.." ms | /mob stats") elseif obj.enabled then say("Lokacja: "..tostring(obj.lastRoom or "nieznana")) end
+        if module=="mob" then
+          say("Podswietlanie mapy: "..(C.mob_map and "ON" or "OFF").." | Potwierdzenie: "..C.mob_delay_ms..
+            " ms | /mob idz: "..C.mob_cooldown_min.." min od wizyty | /mob stats")
+        elseif obj.enabled then say("Lokacja: "..tostring(obj.lastRoom or "nieznana")) end
         return
       end
       if command=="map" then
@@ -382,7 +407,7 @@ event("sysPostHttpDone",function(_,url,body)
   applyPreferences()
 end)
 event("sysPostHttpError",function(_,message,url)
-  if pending and url==pending then local reason,status=B.httpError(message);failedAccess(reason,status) end
+  if pending and url==pending then failedAccess(B.httpError(message)) end
 end)
 function B.uninstall()
   if R then R.reset() end
@@ -418,8 +443,8 @@ end)
 B.shortAliases.mob=tempAlias("^/mob(?:\\s+(.*))?$",function()
   local raw=(matches[2] or ""):match("^%s*(.-)%s*$")
   local cmd,args=raw:match("^(%S+)%s*(.*)$")
-  local commands={on=true,off=true,list=true,sync=true,map=true,reset=true,import=true,help=true,status=true,delay=true,stats=true}
-  if cmd and commands[cmd] then B.command("mob",cmd,args)
+  local commands={on=true,off=true,list=true,sync=true,map=true,reset=true,import=true,help=true,status=true,delay=true,stats=true,idz=true,cooldown=true}
+  if cmd and commands[cmd:lower()] then B.command("mob",cmd,args)
   else B.command("mob","list",raw) end
 end)
 B.shortAliases.calendar=tempAlias("^/kal(?:\\s+(.*))?$",function()

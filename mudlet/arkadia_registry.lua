@@ -46,7 +46,7 @@ end
 function R.call(m,command,params,callback)
   local session=m.session
   if not session then return end
-  B.request(m.key,command,params,function(result,err,status)
+  B.request(m.key,command,params,function(result,err,status,debugOnly)
     if m.session~=session then return end
     if status==401 or status==403 or status==404 then
       R.stop(m)
@@ -54,7 +54,7 @@ function R.call(m,command,params,callback)
       R.say(m,"Dostep wstrzymany. Sprawdz /bot config test.")
       return
     end
-    callback(result,err)
+    callback(result,err,debugOnly)
   end)
 end
 
@@ -67,10 +67,10 @@ function R.sync(m,manual)
   m.busy=true
   local since=manual and 0 or m.revision or 0
   local items,revision={},nil
-  local function finish(err,summary)
+  local function finish(err,summary,debugOnly)
     m.busy=nil
     if err then
-      R.say(m,"Blad synchronizacji: "..err)
+      if not debugOnly then R.say(m,"Blad synchronizacji: "..err) end
     else
       m.revision=revision
       if manual or since==0 or summary then
@@ -81,8 +81,8 @@ function R.sync(m,manual)
   end
   local function fetch(offset)
     local p={offset=string.format("%.0f",offset),since=string.format("%.0f",since),revision=string.format("%.0f",revision or 0)}
-    R.call(m,"state",p,function(data,err)
-      if not data then finish(err or "Brak odpowiedzi.");return end
+    R.call(m,"state",p,function(data,err,debugOnly)
+      if not data then finish(err or "Brak odpowiedzi.",nil,debugOnly);return end
       if type(data.revision)~="number" or data.revision<1 or (revision and revision~=data.revision)
           or type(data.next)~="number" or type(data.items)~="table" then
         finish("Niespojna strona danych. Ponow sync.");return

@@ -19,7 +19,7 @@ end
 ArkadiaBot = ArkadiaBot or {}
 ArkadiaBot.url = ArkadiaBot.url or "https://bot.example.org/api/v1/command"
 ArkadiaBot.token = ArkadiaBot.token or "CHANGE_ME"
-ArkadiaBot.version = "0.11.3"
+ArkadiaBot.version = "0.11.4"
 
 -- Convert all displayed text, including API data, to printable ASCII.
 local asciiMap = {
@@ -63,7 +63,7 @@ local function itemColor(kind)
 end
 
 -- Mudlet exposes the error message and URL, not the HTTP error body. Keep
--- transport details visible, but never echo API credentials or control codes.
+-- credentials and control codes out of messages, including debug output.
 function ArkadiaBot.safeMessage(value)
   local s=ascii(value):gsub("[%c]"," ")
   s=s:gsub("[Bb][Ee][Aa][Rr][Ee][Rr]%s+[^%s]+","Bearer [UKRYTO]")
@@ -112,12 +112,16 @@ function ArkadiaBot.httpError(message)
       for _,pair in ipairs(phrases) do if low:find(pair[1],1,true) then status=pair[2];break end end
     end
   end
-  local reason
+  local reason,debugOnly
   if status and status>=400 and status<=599 then
     reason="HTTP "..status..": "..(reasons[status] or (status>=500 and "Blad serwera." or "Zadanie odrzucone."))
   else
     status=nil
-    if low:find("host not found",1,true) or low:find("could not resolve",1,true) or low:find("dns",1,true) then reason="DNS: nie mozna znalezc adresu serwera."
+    if low:find("server stopped accepting new streams before this stream was established",1,true)
+        or low:find("goaway received, cannot start a request",1,true) then
+      reason="Zamykanie polaczenia HTTP/2 (GOAWAY)."
+      debugOnly=true
+    elseif low:find("host not found",1,true) or low:find("could not resolve",1,true) or low:find("dns",1,true) then reason="DNS: nie mozna znalezc adresu serwera."
     elseif low:find("certificate",1,true) or low:find("ssl",1,true) or low:find("tls",1,true) then reason="TLS: blad certyfikatu lub szyfrowania HTTPS."
     elseif low:find("refused",1,true) then reason="Polaczenie odrzucone. Sprawdz serwis, port i proxy."
     elseif low:find("timed out",1,true) or low:find("timeout",1,true) then reason="Timeout polaczenia z serwerem."
@@ -125,7 +129,7 @@ function ArkadiaBot.httpError(message)
     else reason="Blad HTTP/transportu (brak kodu odpowiedzi)." end
   end
   if safe~="" then reason=reason.." | "..safe end
-  return reason,status
+  return reason,status,debugOnly
 end
 function ArkadiaBot.applicationError(data)
   if type(data)~="table" or type(data.error)~="string" then return nil end
@@ -159,6 +163,15 @@ local function traceRequest(p,result)
   local ms=math.max(0,math.floor(1000*(getEpoch()-p.started)+0.5))
   ArkadiaBot.trace("API","#"..p.serial.." "..operation(p).." | "..result.." | "..ms.." ms")
 end
+local function reportHTTPFailure(p,detail,status,debugOnly)
+  traceRequest(p,debugOnly and detail or "blad HTTP")
+  -- Failure callbacks must still release their synchronization state.
+  if p.callback then
+    p.callback(nil,detail,status,debugOnly)
+  elseif not debugOnly then
+    out("\n[bot] "..operation(p)..": "..detail.."\n")
+  end
+end
 function ArkadiaBot.request(module, command, params, callback)
   if ArkadiaBot.url=="" or ArkadiaBot.token=="CHANGE_ME" or ArkadiaBot.token=="" then
     out("\n[bot] Ustaw serwer i token API: /bot config help.\n")
@@ -175,8 +188,12 @@ function ArkadiaBot.request(module, command, params, callback)
     headers["X-Arkadia-Batch"]=module
   end
   local ok,ret,err=pcall(function() return postHTTP(yajl.to_string(data), url, headers) end)
-  local failure=ArkadiaBot.startError(ok,ret,err)
-  if failure then takeRequest(url);traceRequest(p,"blad wysylania");if callback then callback(nil,failure);return end;out("\n[bot] "..operation(p)..": "..failure.."\n");return end
+  local failure,status,debugOnly=ArkadiaBot.startError(ok,ret,err)
+  if failure then
+    takeRequest(url)
+    reportHTTPFailure(p,failure,status,debugOnly)
+    return
+  end
   p.timer=tempTimer(25,function()
     if ArkadiaBot.pendingRequests[url]==p then
       ArkadiaBot.pendingRequests[url]=nil
@@ -345,9 +362,7 @@ function ArkadiaBot.onDone(event, url, response)
 end
 function ArkadiaBot.onError(event, message, url)
   local p=takeRequest(url);if not p then return end
-  traceRequest(p,"blad HTTP")
-  if p.callback then local detail,status=ArkadiaBot.httpError(message);p.callback(nil,detail,status);return end
-  out("\n[bot] "..operation(p)..": "..ArkadiaBot.httpError(message).."\n")
+  reportHTTPFailure(p,ArkadiaBot.httpError(message))
 end
 if ArkadiaBot.doneHandler then killAnonymousEventHandler(ArkadiaBot.doneHandler) end
 if ArkadiaBot.errorHandler then killAnonymousEventHandler(ArkadiaBot.errorHandler) end

@@ -1210,10 +1210,10 @@ function L:finish_capture()
     local previous=self.db.posters[self:source_key(c.source)]
     local changes=self:compare_snapshot(previous,entries)
     self.uploading=true
-    R.call(self,"scan",{revision=string.format("%.0f",c.revision),data=scanData(c.source,entries)},function(reply,err)
+    R.call(self,"scan",{revision=string.format("%.0f",c.revision),data=scanData(c.source,entries)},function(reply,err,debugOnly)
         self.uploading=nil
         if not reply or not reply.revision then
-            R.say(self,"Nie potwierdzono zapisu. "..(err or "Sprawdz /lg sync."))
+            R.say(self,"Nie potwierdzono zapisu. "..(not debugOnly and err or "Sprawdz /lg sync."))
         else
             R.say(self,"Zapisano list dla wszystkich. ID "..c.source.room_id.." | wpisy: "..#entries)
             self:show_snapshot_changes(changes)
@@ -1277,10 +1277,10 @@ function L:import()
             R.sync(self,true)
             return
         end
-        R.call(self,"import",{data=scanData(p,p.entries),revision=string.format("%.0f",rev)},function(reply,err)
+        R.call(self,"import",{data=scanData(p,p.entries),revision=string.format("%.0f",rev)},function(reply,err,debugOnly)
             if not reply or not reply.revision then
                 self.uploading=nil
-                R.say(self,"Przerwano import: "..(err or "niepoprawna odpowiedz"))
+                R.say(self,debugOnly and "Przerwano import." or "Przerwano import: "..(err or "niepoprawna odpowiedz"))
                 R.sync(self,true)
                 return
             end

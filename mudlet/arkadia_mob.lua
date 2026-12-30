@@ -2,6 +2,7 @@
 if ArkadiaMob and ArkadiaMob.uninstall then ArkadiaMob.uninstall() end
 ArkadiaMob = {url="https://bot.example.org/api/v1/mob", token="CHANGE_ME", enabled=false, handlers={}, aliases={}, visits={}, rules={}, locations={}, owners={}, missing={}, batch={}, queue={}, revision=nil, serial=0, mapOn=true, delayMs=500, highlighted={}, byRoom={}, exact={}, words={}}
 local M=ArkadiaMob
+M.cooldownMinutes=30
 local pl={ ["ą"]="a",["ć"]="c",["ę"]="e",["ł"]="l",["ń"]="n",["ó"]="o",["ś"]="s",["ź"]="z",["ż"]="z",["Ą"]="A",["Ć"]="C",["Ę"]="E",["Ł"]="L",["Ń"]="N",["Ó"]="O",["Ś"]="S",["Ź"]="Z",["Ż"]="Z" }
 local lowerPL={ ["Ą"]="ą",["Ć"]="ć",["Ę"]="ę",["Ł"]="ł",["Ń"]="ń",["Ó"]="ó",["Ś"]="ś",["Ź"]="ź",["Ż"]="ż" }
 local function ascii(s) s=tostring(s or ""):gsub("[\194-\244][\128-\191]*",function(c)return pl[c] or "?" end);return (s:gsub("[^\032-\126\n\t]","?")) end
@@ -114,8 +115,9 @@ local function requestError(ok,ret,err)
  if not ok then return httpError(ret) end
  if ret==false or (ret==nil and err~=nil) then return httpError(err or "Mudlet odrzucil zadanie.") end
 end
-local function reportError(operation,reason)
+local function reportError(operation,reason,debugOnly)
  local detail=operation..": "..reason
+ if debugOnly then trace(detail);return end
  if M.lastErrorText~=detail or not M.lastError or getEpoch()-M.lastError>=30 then
   say(detail);M.lastError=getEpoch();M.lastErrorText=detail
  end
@@ -188,8 +190,8 @@ local function flush()
  if report.revision~=M.revision then return flush() end
  local url=serialURL("/observe","");M.pendingPost={url=url,report=report}
  local ok,ret,err=pcall(function() return postHTTP(yajl.to_string(report),url,auth()) end)
- local failure=requestError(ok,ret,err)
- if failure then reportError("Zapis obserwacji",failure);M.pendingPost=nil;invalidate();return end
+ local failure,_,debugOnly=requestError(ok,ret,err)
+ if failure then reportError("Zapis obserwacji",failure,debugOnly);M.pendingPost=nil;invalidate();return end
  M.postTimeout=tempTimer(15,function() M.pendingPost=nil;M.postTimeout=nil;invalidate();reportError("Zapis obserwacji","Limit czasu odpowiedzi API (15 s). Katalog zostanie odswiezony.");refresh() end)
 end
 local function enqueue(id,hits)
@@ -491,10 +493,20 @@ local function finishSync()
  if s.verbose or s.startup then say(summary) else trace(summary) end
  highlight();flush();if M.showAfter then local q=M.showAfter;M.showAfter=nil;M.show(q) end;schedule(M.frame)
 end
+local function failSync(reason,debugOnly)
+ M.sync=nil
+ invalidate()
+ M.rules={}
+ M.locations={}
+ clearHighlights()
+ reportError("Synchronizacja katalogu",reason,debugOnly)
+end
 local function pageRequest(section,offset)
  local s=M.sync;if not s then return end
  s.section=section;s.url=serialURL("/state","section="..section.."&offset="..offset)
- local ok,ret,err=pcall(getHTTP,s.url,auth());local failure=requestError(ok,ret,err);if failure then M.sync=nil;invalidate();M.rules={};M.locations={};clearHighlights();reportError("Synchronizacja katalogu",failure);return end
+ local ok,ret,err=pcall(getHTTP,s.url,auth())
+ local failure,_,debugOnly=requestError(ok,ret,err)
+ if failure then failSync(failure,debugOnly);return end
  M.syncTimeout=tempTimer(20,function() M.sync=nil;invalidate();M.syncTimeout=nil;M.rules={};M.locations={};clearHighlights();say("Limit czasu pobrania katalogu.") end)
 end
 refresh=function(verbose,startup)
@@ -524,21 +536,107 @@ function M.start(fresh)
  if fresh then captureList() end
  M.refreshTimer=tempTimer(60,periodic)
 end
+local function distance(current,id,cache)
+ if not current then return nil end
+ if current==id then return 0 end
+ if cache[id]==nil then
+  -- The mapper stores each computed path in these globals. Keep the
+  -- previous route while displaying or comparing candidates.
+  local path,directions,weights=speedWalkPath,speedWalkDir,speedWalkWeight
+  local ok,found=pcall(getPath,current,id)
+  cache[id]=ok and found and type(speedWalkPath)=="table" and #speedWalkPath or false
+  speedWalkPath,speedWalkDir,speedWalkWeight=path,directions,weights
+ end
+ return cache[id] or nil
+end
+
+local function visitAge(kind,id,now)
+ local ts=tonumber(M.visits[key(kind,id)])
+ if ts and ts>0 then return math.max(0,now-ts) end
+end
+
+local function showVisit(age)
+ if age==nil then echo(string.format("%-15s","nigdy"));return end
+ if age>3600 then setFgColor(90,205,130)
+ elseif age>=1800 then setFgColor(255,165,65)
+ else setFgColor(245,105,105) end
+ local label=string.format("%dd %02dh %02dm",math.floor(age/86400),math.floor(age/3600)%24,math.floor(age/60)%60)
+ echo(string.format("%-15s",label))
+ resetFormat()
+end
+
 function M.show(filter)
  if not M.revision then say("Brak aktualnego katalogu. Uzyj /bot mob on.");return end
- filter=norm(filter);local rows={};local current=room()
- for _,l in ipairs(M.locations) do if filter=="" or norm(l.kind)==filter then
-  local id=tonumber(l.room_id);local d=nil;if id and current then if id==current then d=0 else local ok,found=pcall(getPath,current,id);if ok and found and type(speedWalkPath)=="table" then d=#speedWalkPath end end end
-  rows[#rows+1]={l=l,d=d or math.huge,ts=tonumber(M.visits[key(l.kind,id)])}
- end end
- table.sort(rows,function(a,b) if a.d~=b.d then return a.d<b.d end;if a.l.kind~=b.l.kind then return a.l.kind<b.l.kind end;return a.l.room_id<b.l.room_id end)
+ filter=norm(filter)
+ local rows,distances={},{}
+ local current,now=room(),os.time()
+ for _,l in ipairs(M.locations) do
+  local id=validRoom(l.room_id)
+  if id and (filter=="" or norm(l.kind)==filter) then
+   rows[#rows+1]={location=l,id=id,distance=distance(current,id,distances)}
+  end
+ end
+ table.sort(rows,function(a,b)
+  if a.distance~=b.distance then
+   if a.distance==nil then return false end
+   return b.distance==nil or a.distance>b.distance
+  end
+  if a.location.kind~=b.location.kind then return a.location.kind<b.location.kind end
+  return a.id<b.id
+ end)
  echo("\nRODZAJ                   | ID       | ODL.  | OSTATNIA WIZYTA | REGION\n"..string.rep("-",82).."\n")
- for _,r in ipairs(rows) do local l=r.l;local age="nigdy";if r.ts then local sec=math.max(0,os.time()-r.ts);age=string.format("%dd %02dh %02dm",math.floor(sec/86400),math.floor(sec/3600)%24,math.floor(sec/60)%60) end
-  local id=tonumber(l.room_id);setFgColor(100,190,255);echoLink(string.format("%-24s",text(l.kind)),function() expandAlias("/idz "..id) end,"Idz do lokacji "..id,true);resetFormat();echo(string.format(" | %-8d | %5s | %-15s | %s\n",id,r.d==math.huge and "-" or tostring(r.d),age,text(l.region)))
+ for _,r in ipairs(rows) do
+  local l,id=r.location,r.id
+  local destination=string.format("%d",id)
+  setFgColor(100,190,255)
+  echoLink(string.format("%-24s",text(l.kind)),function() expandAlias("/idz "..destination) end,"Idz do lokacji "..destination,true)
+  resetFormat()
+  echo(string.format(" | %-8d | %5s | ",id,r.distance or "-"))
+  showVisit(visitAge(l.kind,id,now))
+  echo(" | "..text(l.region).."\n")
  end
  say("Lokacje: "..#rows..". Wizyty tylko lokalnie.")
 end
+
+local function goToNearest()
+ if not M.enabled or not connected() then say("Tracker wylaczony. Uzyj /mob on.");return end
+ local current=room()
+ if not current then say("Brak aktualnej lokacji mappera.");return end
+ if not M.revision then
+  refresh()
+  say("Poczekaj na synchronizacje katalogu i ponow /mob idz.")
+  return
+ end
+ local now,minAge=os.time(),M.cooldownMinutes*60
+ local distances={}
+ local target,targetID,targetDistance
+ for _,l in ipairs(M.locations) do
+  local id=validRoom(l.room_id)
+  if id and id~=current then
+   local age=visitAge(l.kind,id,now)
+   if age==nil or age>=minAge then
+    local steps=distance(current,id,distances)
+    if steps and steps>0 and (not targetDistance or steps<targetDistance or
+        (steps==targetDistance and id<targetID)) then
+     target,targetID,targetDistance=l,id,steps
+    end
+   end
+  end
+ end
+ if not target then
+  say("Brak celu z dostepna trasa i ostatnia wizyta co najmniej "..M.cooldownMinutes.." min temu.")
+  return
+ end
+ say(string.format("Cel: %s | ID: %d | odleglosc: %d",text(target.kind),targetID,targetDistance))
+ expandAlias(string.format("/idz %d",targetID))
+end
+
 function M.command(cmd,arg)
+ if cmd=="idz" then
+  if norm(arg)~="" then say("Uzyj /mob idz. Czas od wizyty ustawisz w /mob cooldown.");return end
+  goToNearest()
+  return
+ end
  if cmd=="stats" then
   local s=M.stats
   local pending=s.detected-s.confirmed-s.moved-s.gone-s.unconfirmed-s.cancelled-s.immediate
@@ -556,7 +654,12 @@ event("gmcp.objects.nums",captureList)
 event("gmcp.objects.data",objectsParsed)
 event("gmcp_parsing_finished",objectsParsed)
 event("sysGetHttpDone",function(_,url,body) local s=M.sync;if not s or url~=s.url then return end;if M.syncTimeout then killTimer(M.syncTimeout);M.syncTimeout=nil end;local ok,d=pcall(yajl.to_value,body);local failure=ok and applicationError(d);if failure or not ok or type(d)~="table" or type(d.items)~="table" or not tonumber(d.revision) or not tonumber(d.next) then M.sync=nil;invalidate();M.rules={};M.locations={};clearHighlights();reportError("Synchronizacja katalogu",failure or "Nieprawidlowa odpowiedz API (oczekiwano JSON katalogu). Sprawdz serwer.");return end;if s.revision and s.revision~=d.revision then M.sync=nil;invalidate();refresh(s.verbose,s.startup);return end;s.revision=d.revision;for _,x in ipairs(d.items) do s[s.section][#s[s.section]+1]=x end;if d.next>=0 then pageRequest(s.section,d.next) elseif s.section=="rules" then pageRequest("locations",0) else finishSync() end end)
-event("sysGetHttpError",function(_,message,url) if M.sync and M.sync.url==url then if M.syncTimeout then killTimer(M.syncTimeout);M.syncTimeout=nil end;M.sync=nil;invalidate();M.rules={};M.locations={};clearHighlights();reportError("Synchronizacja katalogu",httpError(message)) end end)
+event("sysGetHttpError",function(_,message,url)
+ if not M.sync or M.sync.url~=url then return end
+ if M.syncTimeout then killTimer(M.syncTimeout);M.syncTimeout=nil end
+ local detail,_,debugOnly=httpError(message)
+ failSync(detail,debugOnly)
+end)
 event("sysPostHttpDone",function(_,url,body) local p=M.pendingPost;if not p or p.url~=url then return end;if M.postTimeout then killTimer(M.postTimeout);M.postTimeout=nil end;M.pendingPost=nil;local ok,d=pcall(yajl.to_value,body);local failure=ok and applicationError(d);if failure or not ok or type(d)~="table" or type(d.added)~="number" then
  reportError("Zapis obserwacji",failure or "Nieprawidlowa odpowiedz API.");invalidate()
  if failure and d.code=="refresh_configuration" then refresh() end
@@ -568,7 +671,15 @@ event("sysPostHttpDone",function(_,url,body) local p=M.pendingPost;if not p or p
  else say("Dodano lokacje mobow: "..d.added.." | ID: "..p.report.room_id) end
  refresh()
  end;flush() end end)
-event("sysPostHttpError",function(_,message,url) if M.pendingPost and M.pendingPost.url==url then M.pendingPost=nil;if M.postTimeout then killTimer(M.postTimeout);M.postTimeout=nil end;invalidate();local detail,status=httpError(message);reportError("Zapis obserwacji",detail);if status==409 then refresh() end end end)
+event("sysPostHttpError",function(_,message,url)
+ if not M.pendingPost or M.pendingPost.url~=url then return end
+ M.pendingPost=nil
+ if M.postTimeout then killTimer(M.postTimeout);M.postTimeout=nil end
+ invalidate()
+ local detail,status,debugOnly=httpError(message)
+ reportError("Zapis obserwacji",detail,debugOnly)
+ if status==409 then refresh() end
+end)
 for _,name in ipairs({"sysDisconnectionEvent","sysConnectionEvent","sysExitEvent"}) do event(name,function() stop(true) end) end
 -- Only the shared /bot alias is installed by arkadia_config.lua.
 function M.uninstall()
